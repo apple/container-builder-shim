@@ -22,10 +22,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,5 +221,112 @@ func TestReceiver_Receive_ServerError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "<err>") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// makeTreeTar builds a tar containing a directory tree with n files and
+// returns it along with every path Receive is expected to walk.
+func makeTreeTar(n int) ([]byte, []string, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	var want []string
+	if n > 0 {
+		if err := tw.WriteHeader(&tar.Header{Name: "dir/", Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+			return nil, nil, err
+		}
+		want = append(want, "dir")
+	}
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("dir/file%03d", i)
+		data := []byte(name)
+		hdr := &tar.Header{Name: name, Mode: 0o644, Size: int64(len(data)), Typeflag: tar.TypeReg}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, nil, err
+		}
+		if _, err := tw.Write(data); err != nil {
+			return nil, nil, err
+		}
+		want = append(want, name)
+	}
+	if err := tw.Close(); err != nil {
+		return nil, nil, err
+	}
+	return buf.Bytes(), want, nil
+}
+
+func TestReceiver_Receive_ConcurrentSameContent(t *testing.T) {
+	// Regression for apple/container-builder-shim#92: concurrent receives
+	// of identical content share a checksum. They used to share <hash>.tar,
+	// so one receive could remove the tar while another was still writing
+	// or unpacking it (ENOENT), and they used to treat <hash>/ as cached as
+	// soon as it was created, so a receive could walk a partially unpacked
+	// or empty tree without any error.
+	for _, tc := range []struct {
+		name  string
+		files int
+	}{
+		{name: "tree", files: 200},
+		{name: "empty", files: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive, want, err := makeTreeTar(tc.files)
+			if err != nil {
+				t.Fatalf("makeTreeTar: %v", err)
+			}
+			hashBytes := sha256.Sum256(archive)
+			hash := hex.EncodeToString(hashBytes[:])
+			sort.Strings(want)
+
+			const receivers = 16
+			tmpDir := t.TempDir()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			var wg sync.WaitGroup
+			errs := make([]error, receivers)
+			walked := make([][]string, receivers)
+			for i := 0; i < receivers; i++ {
+				demux := newDemux(ctx)
+				_ = demux.Accept(btPacket(nil, false, map[string]string{"hash": hash}))
+				_ = demux.Accept(btPacket(archive[:512], false, nil))
+				_ = demux.Accept(btPacket(archive[512:], true, nil))
+
+				wg.Add(1)
+				go func(i int, demux *stream.Demultiplexer) {
+					defer wg.Done()
+					r := NewTarReceiver(tmpDir, demux)
+					_, errs[i] = r.Receive(ctx, nil, nil, func(p string, _ fs.DirEntry, _ error) error {
+						walked[i] = append(walked[i], p)
+						return nil
+					})
+				}(i, demux)
+			}
+			wg.Wait()
+
+			for i := 0; i < receivers; i++ {
+				if errs[i] != nil {
+					t.Errorf("receiver %d: Receive failed: %v", i, errs[i])
+					continue
+				}
+				got := walked[i]
+				sort.Strings(got)
+				if !slices.Equal(got, want) {
+					t.Errorf("receiver %d: walked %d entries, want %d", i, len(got), len(want))
+				}
+			}
+
+			// Only the finished tree should remain: no temp tars or dirs.
+			entries, err := os.ReadDir(tmpDir)
+			if err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			if len(entries) != 1 || entries[0].Name() != hash || !entries[0].IsDir() {
+				var names []string
+				for _, e := range entries {
+					names = append(names, e.Name())
+				}
+				t.Fatalf("cache base contents = %v, want only %s/", names, hash)
+			}
+		})
 	}
 }

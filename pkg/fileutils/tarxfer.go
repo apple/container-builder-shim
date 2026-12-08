@@ -19,6 +19,7 @@ package fileutils
 import (
 	"archive/tar"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -62,7 +63,6 @@ func (r *Receiver) Receive(ctx context.Context, dockerfile []byte, dockerignore 
 	}
 
 	cacheDir := filepath.Join(r.cacheBase, checksum)
-	tarFile := cacheDir + ".tar"
 
 	cached, err := checkCache(cacheDir, r.cacheBase)
 	if err != nil {
@@ -74,25 +74,38 @@ func (r *Receiver) Receive(ctx context.Context, dockerfile []byte, dockerignore 
 		return "", err
 	}
 
+	// Concurrent receives of the same content share a checksum, so the tar
+	// is streamed into a file unique to this receive rather than a shared
+	// <hash>.tar that another receive could truncate or remove.
+	var tarFile *os.File
+	var body io.Writer
 	if !cached {
-		if err := writeTar(tarFile, header); err != nil {
+		tarFile, err = os.CreateTemp(r.cacheBase, checksum+".*.tar")
+		if err != nil {
 			return "", err
 		}
+		defer func() {
+			_ = tarFile.Close()
+			_ = os.Remove(tarFile.Name())
+		}()
+		if _, err := tarFile.Write(header); err != nil {
+			return "", err
+		}
+		body = tarFile
 	}
 
-	full, err := readTarBody(ctx, errCh, dataCh, tarFile, cached)
+	full, err := readTarBody(ctx, errCh, dataCh, body)
 	if err != nil {
-		if !cached {
-			_ = os.Remove(tarFile)
-		}
 		return "", err
 	}
 
 	if !cached && full {
-		if err := unpackTar(ctx, tarFile, cacheDir); err != nil {
+		if err := tarFile.Close(); err != nil {
 			return "", err
 		}
-		_ = os.Remove(tarFile)
+		if err := unpackToCache(ctx, tarFile.Name(), r.cacheBase, cacheDir, checksum); err != nil {
+			return "", err
+		}
 	}
 
 	if len(dockerignore) > 0 {
@@ -211,25 +224,17 @@ func readTarHeader(ctx context.Context, errCh <-chan error, dataCh <-chan []byte
 	}
 }
 
-func readTarBody(ctx context.Context, errCh <-chan error, dataCh <-chan []byte, tarPath string, cached bool) (bool, error) {
-	var f *os.File
-	var err error
-	if !cached {
-		f, err = os.OpenFile(tarPath, os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return false, err
-		}
-		defer f.Close()
-	}
-
+// readTarBody drains the remaining tar data. If w is nil (cache hit) the data
+// is discarded.
+func readTarBody(ctx context.Context, errCh <-chan error, dataCh <-chan []byte, w io.Writer) (bool, error) {
 	for {
 		select {
 		case d, ok := <-dataCh:
 			if !ok {
 				return true, nil
 			}
-			if !cached {
-				if _, wErr := f.Write(d); wErr != nil {
+			if w != nil {
+				if _, wErr := w.Write(d); wErr != nil {
 					return false, wErr
 				}
 			}
@@ -250,14 +255,33 @@ func checkCache(cachePath, basePath string) (bool, error) {
 	return false, os.MkdirAll(basePath, 0o755)
 }
 
-func writeTar(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+// unpackToCache unpacks tarFile into a temporary directory next to cacheDir
+// and renames it into place, so cacheDir is never observed partially
+// populated. If another receive installed cacheDir first, its tree has the
+// same content: the temporary copy is discarded and the existing one is used.
+func unpackToCache(ctx context.Context, tarFile, cacheBase, cacheDir, checksum string) error {
+	tmpDir, err := os.MkdirTemp(cacheBase, checksum+".*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(data)
-	return err
+	if err := os.Chmod(tmpDir, 0o755); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+	if err := unpackTar(ctx, tarFile, tmpDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+	if err := os.Rename(tmpDir, cacheDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		// Renaming a directory onto a non-empty one fails with EEXIST or
+		// ENOTEMPTY, both of which match fs.ErrExist.
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func unpackTar(ctx context.Context, tarFile, dest string) error {
