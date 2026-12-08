@@ -50,6 +50,13 @@ var (
 	vsockMode       = false
 )
 
+// The debug endpoints serve profiles and process internals without authentication, so they listen on
+// the loopback interface only. Reach them from inside the builder, for example with `container exec`.
+const (
+	pprofAddress         = "127.0.0.1:10000"
+	buildkitDebugAddress = "127.0.0.1:10001"
+)
+
 var app = &cobra.Command{
 	Use:           os.Args[0],
 	Short:         "BuildKit shim that interfaces with the container builder API",
@@ -76,8 +83,8 @@ var app = &cobra.Command{
 		}
 		if debug {
 			go func() {
-				// Start pprof server on :10000
-				if err := http.ListenAndServe(":10000", nil); err != nil {
+				// Start pprof server on loopback only
+				if err := http.ListenAndServe(pprofAddress, nil); err != nil {
 					log.Errorf("pprof HTTP server failed: %v", err)
 				}
 			}()
@@ -117,7 +124,7 @@ var app = &cobra.Command{
 			}
 			if debug {
 				config.Log = &buildkit.LogConfig{Level: "debug"}
-				config.GRPC.DebugAddress = "0.0.0.0:10001"
+				config.GRPC.DebugAddress = buildkitDebugAddress
 			}
 			runcPath, err := exec.LookPath("buildkit-runc")
 			if err == nil {
