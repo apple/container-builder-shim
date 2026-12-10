@@ -123,7 +123,7 @@ check-licenses:
 
 .PHONY: image
 image: build-linux
-	container build -t $(BINARY_NAME):$(GIT_TAG) .
+	container build --arch arm64 --arch amd64 -t $(BINARY_NAME):$(GIT_TAG) .
 
 .PHONY: release
 release: fmt vet lint test build-linux docker-image
