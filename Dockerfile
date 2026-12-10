@@ -1,7 +1,8 @@
 # meta arg for final base image
 ARG FINAL_IMAGE=docker.io/moby/buildkit:v0.34.1
 
-FROM golang:1.26-alpine AS build-base
+# Build on the build host's platform; Go cross-compiles for TARGETARCH.
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build-base
 
 ARG GIT_TAG
 ENV VERSION=${GIT_TAG:-dev}
@@ -21,9 +22,10 @@ COPY vendor vendor
 COPY *.go .
 COPY ./pkg ./pkg
 
-# Ensure TARGETARCH and TARGETOS are set if cross-compiling (e.g., via --build-arg)
-# Defaulting to arm64/linux if not set
-RUN GOARCH=${TARGETARCH:-arm64} GOOS=${TARGETOS:-linux} CGO_ENABLED=0 go build \
+# Declared here so that only this step depends on the target platform.
+ARG TARGETOS
+ARG TARGETARCH
+RUN GOARCH=${TARGETARCH} GOOS=${TARGETOS:-linux} CGO_ENABLED=0 go build \
 	-v \
 	-ldflags "-w -s -extldflags '-static' -X main.VERSION=${VERSION}" \
 	-tags "osusergo netgo static_build seccomp" \
